@@ -111,7 +111,7 @@ def reddit():
     urls = re.findall(r"https://www\.reddit\.com/r/\S+/comments/\S+", o)
     if not urls: return False, "search gave nothing: " + o[:120]
     t = run(f'python3 reddit.py thread "{urls[0]}" --max-calls 6', timeout=200)
-    m = re.search(r"--- (\d+) comments read live", t)
+    m = re.search(r"--- (\d+) comments read (live|from)", t)
     n = int(m.group(1)) if m else 0
     return n >= 5, f"feed ok; {len(urls)} threads found; {n} comments read from the top one"
 

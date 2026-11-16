@@ -1,5 +1,5 @@
 #!/bin/bash
-# YouTube from the sandbox: yt-dlp + Node as JS runtime + bgutil token server. Tested Oct 9, 2026.
+# YouTube from the sandbox: yt-dlp + Node as JS runtime + bgutil token server. Tested Nov 16, 2026.
 # Usage: bash yt.sh setup | subs URL [OUTNAME] | search "query" [N] | info URL | comments URL [N] | frame URL SECONDS [out.png]
 set -e
 TS=$HOME/bgutil-ytdlp-pot-provider
@@ -17,9 +17,16 @@ setup)
   up && echo "ready: token server on 127.0.0.1:4416" || { echo "TOKEN SERVER FAILED: see /tmp/bgutil.log"; exit 1; } ;;
 subs)
   out=${3:-transcript}
-  for try in 1 2 3; do
-    $YT --skip-download --write-subs --write-auto-subs --sub-langs "en.*,en" --sub-format vtt -o "$out" "$2" >/tmp/yt.log 2>&1 && break
-    grep -q 429 /tmp/yt.log && sleep $((try*10)) || break
+  # Since Nov 2026 mweb/web captions need a subtitle PO token the token server doesn't supply, so ask clients that
+  # don't (android_vr, then web_embedded), mweb last. English and original-language tracks only: auto-translated
+  # tracks (en-de-DE etc.) get HTTP 429.
+  for client in android_vr web_embedded mweb,default; do
+    for try in 1 2; do
+      yt-dlp --js-runtimes node --extractor-args "youtube:player_client=$client" --skip-download --write-subs --write-auto-subs \
+        --sub-langs '^en(-orig|-[A-Z][A-Z])?$' --sub-format vtt -o "$out" "$2" >/tmp/yt.log 2>&1 || true
+      ls "$out"*.vtt >/dev/null 2>&1 && break 2
+      grep -q 429 /tmp/yt.log && sleep $((try*10)) || break
+    done
   done
   f=$(ls -t "$out"*.vtt 2>/dev/null | head -1)
   [ -n "$f" ] || { echo "NO CAPTIONS"; tail -3 /tmp/yt.log; exit 1; }

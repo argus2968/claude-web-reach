@@ -6,7 +6,7 @@
   reddit.py thread SUBREDDIT POST_ID            # or a full thread URL
 No login, no key. Stdlib only. One request about every 1.2 s.
 """
-import argparse, html, json, re, sys, time, urllib.parse, urllib.request
+import argparse, html, http.client, json, re, sys, time, urllib.parse, urllib.request
 from html.parser import HTMLParser
 
 BASE = "https://www.reddit.com"
@@ -113,7 +113,7 @@ SOURCE = ["live"]  # where thread comments came from: "live", "archive" or "rss"
 def thread(sub, pid, max_calls=150):
     """Whole comment tree: first page, every 'load more' batch, and every reply chain deeper than Reddit nests.
     When Reddit blocks its comment pages for this network (HTTP 403, seen from cloud IPs since Nov 2026),
-    the tree comes from the Arctic Shift archive instead, or the thread's public RSS feed for very new posts."""
+    the tree comes from the Arctic Shift archive instead."""
     try:
         get(f"/svc/shreddit/comments/r/{sub}/t3_{pid}")
     except SystemExit as e:
@@ -129,7 +129,7 @@ def _archive(url, timeout=60):
         time.sleep(wait)
         try:
             d = json.load(urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=timeout))
-        except (urllib.error.HTTPError, OSError, ValueError):
+        except (urllib.error.HTTPError, OSError, ValueError, http.client.HTTPException):
             continue
         if d.get("data") is not None: return d
         if "many requests" not in str(d.get("error", "")).lower(): return d
@@ -162,24 +162,10 @@ def thread_elsewhere(sub, pid):
         print("NOTE: Reddit blocked its comment pages for this network; comments come from the Arctic Shift archive "
               "(scores as archived, not live; newest comments may be missing).", file=sys.stderr)
         return out, 0
-    # Too new for the archive: the thread's public RSS feed (newest comments, flat, no scores).
-    try:
-        feed = get(f"/r/{sub}/comments/{pid}/.rss?limit=500")
-    except SystemExit:
-        return [], 0
-    for e in feed.split("<entry>")[1:]:
-        cid = re.search(r"<id>t1_(\w+)</id>", e)
-        if not cid: continue
-        au = re.search(r"<name>/u/([^<]+)</name>", e)
-        upd = re.search(r"<updated>([^<]+)</updated>", e)
-        body = re.search(r'<content type="html">(.*?)</content>', e, re.S)
-        out.append({"thingid": "t1_" + cid.group(1), "parentid": None, "depth": "0", "score": "?",
-                    "author": au.group(1) if au else "?", "created": upd.group(1) if upd else "",
-                    "body": text_of(html.unescape(body.group(1))) if body else ""})
-    SOURCE[0] = "rss"
-    print("NOTE: Reddit blocked its comment pages and the archive doesn't have this thread yet; comments come from "
-          "the thread's RSS feed (newest first, flat, no scores, up to 500).", file=sys.stderr)
-    return out, 0
+    # Too new for the archive. Reddit's RSS feeds ended on Nov 13, 2026, so there is no other logged-out source.
+    print("NOTE: Reddit blocked its comment pages and the Arctic Shift archive doesn't have this thread yet "
+          "(or timed out); retry in a few hours.", file=sys.stderr)
+    return [], 0
 
 
 def thread_live(sub, pid, max_calls=150):
@@ -392,36 +378,69 @@ def parse_posts(page):
     return out, html.unescape(nxt.group(1)) if nxt else None
 
 
+WINDOW = {"hour": 3600, "day": 86400, "week": 7 * 86400, "month": 30 * 86400, "year": 365 * 86400}
+
+
 def posts_elsewhere(sub, sort, t, pages):
-    """Fallback when Reddit blocks the feed pages for this network: the subreddit's public RSS feed (same sort and
-    time window), with votes, comment counts and post text added from the Arctic Shift archive where it has them."""
-    qs = {"limit": min(100, 25 * pages), **({"t": t} if t else {})}
-    feed = get(f"/r/{sub}/{sort}/.rss?" + urllib.parse.urlencode(qs))
+    """Fallback when Reddit blocks the feed pages for this network (its RSS feeds ended Nov 13, 2026): list the
+    subreddit's posts from the Arctic Shift archive and rank them locally. top = highest archived score in the --t
+    window (default day); new = newest first; hot = highest score in the last 24 hours. Busy subreddits post more
+    than the request budget can cover, so the NOTE on stderr says how much of the window was read."""
+    now = int(time.time())
+    span = WINDOW.get((t or "").lower(), 86400) if sort == "top" else 86400
+    if sort == "top" and (t or "").lower() == "all": span = 20 * 365 * 86400
+    want, budget, t0 = 25 * pages, 12 * pages, time.time()
+    fields = "id,title,score,num_comments,created_utc,selftext,url,post_hint"
+    if sort != "new":
+        # The archive times out on long oldest-first scans of busy subreddits, so split the window into slices
+        # (each at least a day for top, 4 hours for hot) and read them round-robin, oldest first within each slice.
+        n = max(1, min(budget, span // (86400 if sort == "top" else 4 * 3600)))
+        edges = [now - span + span * i // n for i in range(n + 1)]
+        slices = [[edges[i], edges[i + 1]] for i in range(n)]  # [cursor, end]
+    else:
+        slices = [[now - span, now]]
+    rows, seen, done = [], set(), [False] * len(slices)
+    while budget > 0 and time.time() - t0 < 60 * pages and False in done:
+        for i, sl in enumerate(slices):
+            if done[i] is not False or budget <= 0: continue
+            budget -= 1
+            qs = {"subreddit": sub, "limit": "auto", "fields": fields}
+            if sort != "new": qs.update({"sort": "asc", "after": sl[0], "before": sl[1]})
+            else: qs.update({"sort": "desc", "after": sl[0], "before": sl[1]})
+            batch = _archive("https://arctic-shift.photon-reddit.com/api/posts/search?" + urllib.parse.urlencode(qs)).get("data")
+            if batch is None: done[i] = None; continue  # archive timed out on this slice
+            fresh = [x for x in batch if x["id"] not in seen]
+            for x in fresh: seen.add(x["id"]); rows.append(x)
+            if len(batch) < 100 or not fresh: done[i] = True; continue
+            if sort != "new": sl[0] = batch[-1]["created_utc"]
+            else: sl[1] = batch[-1]["created_utc"]
+            if sort == "new" and len(rows) >= want: done[i] = True
+            time.sleep(PAUSE)
+    complete = all(x is True for x in done)
+    if sort == "new": rows.sort(key=lambda x: -x["created_utc"])
+    else: rows.sort(key=lambda x: -(x.get("score") or 0))
     out = []
-    for e in feed.split("<entry>")[1:]:
-        pid = re.search(r"<id>t3_(\w+)</id>", e)
-        if not pid: continue
-        link = re.search(r'<link href="([^"]+)"', e)
-        title = re.search(r"<title>(.*?)</title>", e, re.S)
-        pub = re.search(r"<published>([^<]+)</published>", e)
-        out.append({"id": pid.group(1), "title": html.unescape(title.group(1)) if title else "", "score": "?",
-                    "comments": "?", "date": pub.group(1)[:10] if pub else "", "type": "?",
-                    "url": link.group(1) if link else f"{BASE}/r/{sub}/comments/{pid.group(1)}/", "link": "", "body": ""})
-    if out:
-        d = _archive("https://arctic-shift.photon-reddit.com/api/posts/ids?" + urllib.parse.urlencode(
-            {"ids": ",".join(p["id"] for p in out), "fields": "id,score,num_comments,selftext,url,post_hint"}))
-        arc = {a["id"]: a for a in d.get("data") or []}
-        for p in out:
-            a = arc.get(p["id"])
-            if not a: continue
-            p["score"], p["comments"] = a.get("score"), a.get("num_comments")
-            is_self = f"/comments/{p['id']}" in (a.get("url") or "")
-            p["type"] = "text" if is_self else (a.get("post_hint") or "link")
-            body = html.unescape(a.get("selftext") or "")
-            p["body"] = "" if body in ("[removed]", "[deleted]") else body
-            if not is_self: p["link"] = a.get("url") or ""
-    print("NOTE: Reddit blocked its feed pages for this network; posts come from the subreddit's RSS feed in Reddit's "
-          "own order, with votes and comment counts as archived by Arctic Shift (? when not archived yet).", file=sys.stderr)
+    for a in rows[:want]:
+        is_self = f"/comments/{a['id']}" in (a.get("url") or "")
+        body = html.unescape(a.get("selftext") or "")
+        out.append({"id": a["id"], "title": html.unescape(a.get("title") or ""), "score": a.get("score"),
+                    "comments": a.get("num_comments"), "date": time.strftime("%Y-%m-%d", time.gmtime(a["created_utc"])),
+                    "type": "text" if is_self else (a.get("post_hint") or "link"),
+                    "url": f"{BASE}/r/{sub}/comments/{a['id']}/",
+                    "link": "" if is_self else (a.get("url") or ""),
+                    "body": "" if body in ("[removed]", "[deleted]") else body})
+    if rows:
+        lo, hi = min(x["created_utc"] for x in rows), max(x["created_utc"] for x in rows)
+        span_txt = time.strftime("%Y-%m-%d %H:%M", time.gmtime(lo)) + " to " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(hi))
+        cover = (f"the whole window ({span_txt})" if complete or sort == "new" else
+                 f"part of the window ({span_txt}, read in {len(slices)} slices; the subreddit posts more than the request budget "
+                 f"covers, so some top posts may be missing; --pages 3 reads more)")
+    else:
+        cover = "nothing (the archive returned no posts or timed out; retry after a minute)"
+    how = {"top": "ranked by archived score", "new": "newest first", "hot": "approximated as top of the last 24 hours"}.get(sort, "ranked by archived score")
+    print(f"NOTE: Reddit blocked its feed pages for this network and its RSS feeds are gone; posts come from the Arctic "
+          f"Shift archive, {how}, with votes and comment counts as archived (usually below live). Read {len(rows)} "
+          f"posts covering {cover}.", file=sys.stderr)
     return out
 
 

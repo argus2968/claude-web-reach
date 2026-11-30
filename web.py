@@ -11,7 +11,7 @@
   python3 web.py x POST_ID                one X post (text, date, likes)
   python3 web.py hn "query"               Hacker News comment search
 """
-import base64, gzip, html, json, re, sys, urllib.error, urllib.parse, urllib.request
+import base64, gzip, html, json, re, sys, time, urllib.error, urllib.parse, urllib.request
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0 Safari/537.36"
 
 def get(url):
@@ -44,6 +44,7 @@ def you(*q):
         "params": {"name": "you-search", "arguments": {"query": " ".join(q), "count": 10}}})
     t = result_text(raw)
     if not t: return f"NO RESULTS PARSED. Raw reply: {raw[:400]}"
+    if not t.lstrip().startswith("{"): return "NO RESULTS. You.com said: " + t[:300]  # e.g. its shared daily rate limit
     out = []
     for r in json.loads(t).get("results", {}).get("web", []):
         out.append(f"## {r['title']}\n{r['url']} ({r.get('page_age', '')[:10]})")
@@ -113,8 +114,18 @@ def target(query, n=5):
         if len(out) >= int(n): break
     return out
 
+def li_get(url):
+    # Since Nov 30, 2026 LinkedIn's guest endpoints answer about half of requests from this sandbox with HTTP 429,
+    # in short bursts. Wait and retry a few times before giving up.
+    for wait in (4, 8, 15, 25, None):
+        try:
+            return get(url)
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or wait is None: raise
+            time.sleep(wait)
+
 def jobs(keywords, location, start=0):
-    s = get("https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?" +
+    s = li_get("https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?" +
             urllib.parse.urlencode({"keywords": keywords, "location": location, "start": start}))
     out = []
     for card in re.split(r'(?=<li>)', s):
@@ -128,7 +139,7 @@ def jobs(keywords, location, start=0):
     return out
 
 def job(job_id):
-    s = get(f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}")
+    s = li_get(f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}")
     d = re.search(r'show-more-less-html__markup[^>]*>(.*?)</div>', s, re.S)
     title = re.search(r'top-card-layout__title[^>]*>(.*?)</', s, re.S)
     return {"id": job_id, "title": title and text(title.group(1)),

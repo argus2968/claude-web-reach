@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cloud web routes tested Oct 9, 2026 from Claude's sandbox. Plain HTTP, no logins, no keys.
+"""Cloud web routes tested Oct 9, 2026 (Target fixed Nov 30) from Claude's sandbox. Plain HTTP, no logins, no keys.
   python3 web.py you "query"              You.com search, 10 results with long extracts (~100/day)
   python3 web.py exa "query"              Exa search, 5 results with page text
   python3 web.py amazon ASIN              price, stock, rating, star split, "bought in past month", per-topic review summary
@@ -83,14 +83,19 @@ def amazon(asin):
 
 def target(query, n=5):
     q = urllib.parse.quote(query)
-    try:  # Target's own search API; since Nov 2026 it often answers this sandbox with a PerimeterX captcha
-        d = json.loads(get("https://redsky.target.com/redsky_aggregations/v1/web/plp_search_v2?keyword=" + q + "&channel=WEB&count=" + str(n) +
-            "&default_purchasability_filter=true&page=%2Fs%2F" + q + "&pricing_store_id=3991&visitor_id=0&key=9f36aeafbe60771e321a7cc95a78140772ab3e96"))
-        return [{"tcin": p.get("tcin"), "title": html.unescape(p["item"]["product_description"]["title"]),
-                 "price": p.get("price", {}).get("formatted_current_price"), "url": f"https://www.target.com/p/-/A-{p.get('tcin')}"}
-                for p in d["data"]["search"]["products"]]
-    except (ValueError, KeyError, urllib.error.HTTPError):
-        pass
+    api = ("https://redsky.target.com/redsky_aggregations/v1/web/plp_search_v2?keyword=" + q + "&channel=WEB&count=" + str(n) +
+           "&default_purchasability_filter=true&page=%2Fs%2F" + q + "&pricing_store_id=3991&visitor_id=0&key=9f36aeafbe60771e321a7cc95a78140772ab3e96")
+    # Target's own search API (the call its search page makes). Since Nov 2026 it answers this sandbox with a
+    # PerimeterX captcha (HTTP 435), so try it direct, then the same JSON fetched through the Jina reader.
+    for fetch in (lambda: get(api), lambda: urllib.request.urlopen(urllib.request.Request("https://r.jina.ai/" + api,
+                  headers={"X-Return-Format": "text", "X-No-Cache": "true", "Accept": "text/plain"}), timeout=60).read().decode()):
+        try:
+            d = json.loads(fetch())
+            return [{"tcin": p.get("tcin"), "title": html.unescape(p["item"]["product_description"]["title"]),
+                     "price": p.get("price", {}).get("formatted_current_price"), "url": f"https://www.target.com/p/-/A-{p.get('tcin')}"}
+                    for p in d["data"]["search"]["products"]]
+        except (ValueError, KeyError, TypeError, OSError):
+            pass
     # Fallback: the public search page as rendered by the Jina reader. Each product card is a markdown link
     # "[<badges> $price reg$old ... ### Title 4.4 4.44 out of 5 stars ...](.../A-TCIN)".
     for attempt in range(3):  # the reader sometimes snapshots the page before the product grid renders

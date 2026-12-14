@@ -40,15 +40,18 @@ def result_text(raw):
     return None
 
 def you(*q):
-    _, raw = mcp("https://api.you.com/mcp?profile=free", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "you-search", "arguments": {"query": " ".join(q), "count": 10}}})
+    # Dec 2026: the keyless endpoint moved from /mcp?profile=free to /mcp/free, and results carry "snippets"
+    # (plus "highlights" when asked) instead of contents.highlights.
+    _, raw = mcp("https://api.you.com/mcp/free", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "you-search", "arguments": {"query": " ".join(q), "count": 10, "highlights": True}}})
     t = result_text(raw)
     if not t: return f"NO RESULTS PARSED. Raw reply: {raw[:400]}"
     if not t.lstrip().startswith("{"): return "NO RESULTS. You.com said: " + t[:300]  # e.g. its shared daily rate limit
     out = []
     for r in json.loads(t).get("results", {}).get("web", []):
-        out.append(f"## {r['title']}\n{r['url']} ({r.get('page_age', '')[:10]})")
-        out += ["- " + h.replace("\n", " ")[:400] for h in r.get("contents", {}).get("highlights", [])[:3]]
+        out.append(f"## {r['title']}\n{r['url']} ({(r.get('page_age') or '')[:10]})")
+        hl = r.get("highlights") or r.get("contents", {}).get("highlights") or r.get("snippets") or []
+        out += ["- " + (h if isinstance(h, str) else h.get("text", "")).replace("\n", " ")[:400] for h in hl[:3]]
     return "\n".join(out) or "0 results"
 
 def exa(*q):
